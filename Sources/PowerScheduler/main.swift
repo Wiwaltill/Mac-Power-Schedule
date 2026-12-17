@@ -132,7 +132,13 @@ while !Command.terminationRequested {
                 guard latest == config else { throw ScheduleError.message("Konfiguration wurde während der Vorbereitung geändert.") }
                 try reconcile(config)
                 log("Alle Vorbereitungen erfolgreich. Mac wird heruntergefahren.")
-                _ = try Command.run("/sbin/shutdown", ["-h", "now"])
+                do {
+                    _ = try Command.run("/sbin/shutdown", ["-h", "now"])
+                } catch CommandCancellation.afterLaunch {
+                    // macOS may terminate us before shutdown(8) returns. This does
+                    // not confirm poweroff, but must not be reported as a failed preparation.
+                    log("Systemdienst nach gestartetem Shutdown-Befehl beendet; endgültiger Ausschaltzustand kann hier nicht bestätigt werden.")
+                }
             } catch { log("HERUNTERFAHREN ABGEBROCHEN: \(error.localizedDescription)") }
         }
     } catch {

@@ -10,6 +10,18 @@ private final class TerminationState: @unchecked Sendable {
     }
 }
 
+public enum CommandCancellation: Error, LocalizedError, Equatable {
+    case beforeLaunch
+    case afterLaunch
+
+    public var errorDescription: String? {
+        switch self {
+        case .beforeLaunch: "Systemdienst wird beendet; Aktion abgebrochen."
+        case .afterLaunch: "Systemdienst wird beendet; laufende Aktion abgebrochen."
+        }
+    }
+}
+
 public enum Command {
     private static let termination = TerminationState()
     public static var terminationRequested: Bool {
@@ -18,7 +30,7 @@ public enum Command {
     }
     /// Each command owns a process group, so timeouts also terminate child processes.
     public static func run(_ executable: String, _ arguments: [String], timeout: Int = 30) throws -> String {
-        guard !terminationRequested else { throw ScheduleError.message("Systemdienst wird beendet; Aktion abgebrochen.") }
+        guard !terminationRequested else { throw CommandCancellation.beforeLaunch }
         let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: output) }
         var actions: posix_spawn_file_actions_t?
@@ -58,7 +70,7 @@ public enum Command {
                 Thread.sleep(forTimeInterval: 0.3)
                 kill(-pid, SIGKILL)
                 while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
-                if terminationRequested { throw ScheduleError.message("Systemdienst wird beendet; laufende Aktion abgebrochen.") }
+                if terminationRequested { throw CommandCancellation.afterLaunch }
                 throw ScheduleError.message(size > 1_048_576 ? "Aktion wegen zu großer Ausgabe abgebrochen (1 MB)." : "Zeitlimit von \(timeout) Sekunden überschritten.")
             }
             Thread.sleep(forTimeInterval: 0.1)

@@ -71,9 +71,19 @@ final class PowerCoreTests: XCTestCase {
         }
         let started = ProcessInfo.processInfo.systemUptime
         XCTAssertThrowsError(try Command.run("/bin/sleep", ["10"], timeout: 20)) { error in
+            XCTAssertEqual(error as? CommandCancellation, .afterLaunch)
             XCTAssertTrue(error.localizedDescription.contains("Systemdienst wird beendet"))
         }
         XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 5)
+    }
+    func testTerminationBeforeLaunchDoesNotStartCommand() throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        Command.terminationRequested = true
+        defer { Command.terminationRequested = false; try? FileManager.default.removeItem(at: marker) }
+        XCTAssertThrowsError(try Command.run("/usr/bin/touch", [marker.path])) { error in
+            XCTAssertEqual(error as? CommandCancellation, .beforeLaunch)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
     }
     func testOutputLimitAlsoAppliesToQuicklyExitingProcesses() {
         XCTAssertThrowsError(try Command.run("/bin/dd", ["if=/dev/zero", "bs=1048576", "count=2"])) { error in
