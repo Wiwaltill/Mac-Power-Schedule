@@ -118,6 +118,7 @@ public struct ActionRunner: Sendable {
             var lastStatusError: String?
             var reportedRetry = false
             var lastReportedState: String?
+            var shutdownRequested = false
             func remaining(maximum: Int = 15) throws -> Int {
                 let value = Int(ceil(deadline - ProcessInfo.processInfo.systemUptime))
                 guard value > 0 else {
@@ -134,10 +135,18 @@ public struct ActionRunner: Sendable {
                     } catch {
                         let detail = error.localizedDescription
                         // A closing VirtualBox console can temporarily reject a shared session.
-                        // Retry only this specific read failure, never infer poweroff from an error.
-                        guard !Command.terminationRequested,
-                              detail.contains("Failed to get a console object from the direct session"),
-                              detail.contains("VBOX_E_INVALID_OBJECT_STATE") else { throw error }
+                        // Only retry known session teardown failures from showvminfo.
+                        // E_ACCESSDENIED alone must never hide an actual permission error.
+                        let consoleClosing = detail.contains("Failed to get a console object from the direct session")
+                            && detail.contains("VBOX_E_INVALID_OBJECT_STATE")
+                        let sessionClosing = shutdownRequested
+                            && detail.contains("The object is not ready")
+                            && detail.contains("E_ACCESSDENIED")
+                            && detail.contains("component SessionMachine")
+                            && detail.contains("VBoxManageInfo.cpp")
+                            && detail.contains("The session is not locked (session state: Unlocked)")
+                            && detail.contains("NS_ERROR_UNEXPECTED")
+                        guard !Command.terminationRequested, consoleClosing || sessionClosing else { throw error }
                         lastStatusError = detail
                         _ = try remaining()
                         if !reportedRetry {
@@ -176,6 +185,7 @@ public struct ActionRunner: Sendable {
             case .acpi:
                 _ = try run(configuration.vboxPath, ["controlvm", action.target, "acpipowerbutton"], timeout: remaining())
             }
+            shutdownRequested = true
             while true {
                 let current = try state()
                 if current == "poweroff" { return }

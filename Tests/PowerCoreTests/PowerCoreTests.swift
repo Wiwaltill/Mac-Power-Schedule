@@ -236,6 +236,87 @@ final class PowerCoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("calls"), encoding: .utf8), "called\n")
     }
 
+    private let closingSessionError = """
+    VBoxManage: error: The object is not ready
+    VBoxManage: error: Details: code E_ACCESSDENIED (0x80070005), component SessionMachine, interface IMachine
+    VBoxManage: error: Context: GetName(bstr.asOutParam()) at line 1202 of file VBoxManageInfo.cpp
+    VBoxManage: error: The session is not locked (session state: Unlocked)
+    VBoxManage: error: Details: code NS_ERROR_UNEXPECTED (0x8000ffff), component SessionWrap
+    """
+
+    func testHomeAssistantRecoversFromUnlockedSessionAndConfirmsPoweroff() throws {
+        let (directory, fixture) = try virtualBoxFixture("""
+        case "$1" in
+          controlvm) if [ "$3" = keyboardputscancode ]; then touch sent; fi;;
+          showvminfo)
+            if [ ! -f sent ]; then echo 'VMState="running"'; exit 0; fi
+            if [ ! -f retried ]; then
+              touch retried
+              cat >&2 <<'ERROR'
+        \(closingSessionError)
+        ERROR
+              exit 1
+            fi
+            echo 'VMState="poweroff"';;
+          *) exit 2;;
+        esac
+        """)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var config = fixture
+        config.actions[0].shutdownMethod = .homeAssistantConsole
+        var lines: [String] = []
+        try ActionRunner(configuration: config).executeAll { lines.append($0) }
+        XCTAssertTrue(lines.contains { $0.contains("vorübergehend nicht abfragbar") })
+        XCTAssertTrue(lines.contains { $0.contains("Zustand poweroff") })
+        XCTAssertTrue(lines.contains("Erfolgreich: Homebridge"))
+    }
+
+    func testPersistentUnlockedSessionNeverConfirmsPoweroff() throws {
+        let (directory, fixture) = try virtualBoxFixture("""
+        if [ "$1" = controlvm ]; then touch sent; exit 0; fi
+        if [ ! -f sent ]; then echo 'VMState="running"'; exit 0; fi
+        cat >&2 <<'ERROR'
+        \(closingSessionError)
+        ERROR
+        exit 1
+        """)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var config = fixture
+        config.actions[0].timeout = 1
+        var lines: [String] = []
+        XCTAssertThrowsError(try ActionRunner(configuration: config).executeAll { lines.append($0) }) { error in
+            XCTAssertTrue(error.localizedDescription.contains("ausgeschalteter Zustand nicht bestätigt"))
+            XCTAssertTrue(error.localizedDescription.contains("E_ACCESSDENIED"))
+        }
+        XCTAssertFalse(lines.contains("Erfolgreich: Homebridge"))
+    }
+
+    func testUnlockedSessionBeforeShutdownStillFailsImmediately() throws {
+        let (directory, config) = try virtualBoxFixture("""
+        echo called >> calls
+        cat >&2 <<'ERROR'
+        \(closingSessionError)
+        ERROR
+        exit 1
+        """)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        XCTAssertThrowsError(try ActionRunner(configuration: config).executeAll { _ in })
+        XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("calls"), encoding: .utf8), "called\n")
+    }
+
+    func testAccessDeniedWithoutTeardownSignatureStillFailsImmediately() throws {
+        let (directory, config) = try virtualBoxFixture("""
+        if [ "$1" = controlvm ]; then touch sent; exit 0; fi
+        if [ ! -f sent ]; then echo 'VMState="running"'; exit 0; fi
+        echo denied >> calls
+        echo 'E_ACCESSDENIED: Permission denied, component SessionMachine' >&2
+        exit 1
+        """)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        XCTAssertThrowsError(try ActionRunner(configuration: config).executeAll { _ in })
+        XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("calls"), encoding: .utf8), "denied\n")
+    }
+
     func testServiceUpdateRecognizesContentsNotOnlyFileMetadata() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
