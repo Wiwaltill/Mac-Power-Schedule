@@ -223,13 +223,15 @@ final class PowerCoreTests: XCTestCase {
         XCTAssertFalse(lines.contains("Erfolgreich: Homebridge"))
     }
 
-    func testVirtualBoxUnrelatedStatusErrorsStillFailImmediately() throws {
-        let (directory, config) = try virtualBoxFixture("""
+    func testVirtualBoxUnrelatedStatusErrorsRemainUnconfirmedUntilDeadline() throws {
+        let (directory, fixture) = try virtualBoxFixture("""
         echo called >> calls
         echo 'VBoxManage: error: Permission denied' >&2
         exit 1
         """)
         defer { try? FileManager.default.removeItem(at: directory) }
+        var config = fixture
+        config.actions[0].timeout = 1
         XCTAssertThrowsError(try ActionRunner(configuration: config).executeAll { _ in }) { error in
             XCTAssertTrue(error.localizedDescription.contains("Permission denied"))
         }
@@ -301,9 +303,9 @@ final class PowerCoreTests: XCTestCase {
         }
     }
 
-    func testUnlockedSessionBeforeShutdownStillFailsImmediately() throws {
+    func testUnreadableInitialStateNeverSendsShutdownCommand() throws {
         for statusError in closingSessionErrors {
-            let (directory, config) = try virtualBoxFixture("""
+            let (directory, fixture) = try virtualBoxFixture("""
             echo called >> calls
             cat >&2 <<'ERROR'
             \(statusError)
@@ -311,13 +313,15 @@ final class PowerCoreTests: XCTestCase {
             exit 1
             """)
             defer { try? FileManager.default.removeItem(at: directory) }
+            var config = fixture
+            config.actions[0].timeout = 1
             XCTAssertThrowsError(try ActionRunner(configuration: config).executeAll { _ in })
             XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("calls"), encoding: .utf8), "called\n")
         }
     }
 
-    func testAccessDeniedWithoutTeardownSignatureStillFailsImmediately() throws {
-        let (directory, config) = try virtualBoxFixture("""
+    func testAccessDeniedStillCannotConfirmPoweroff() throws {
+        let (directory, fixture) = try virtualBoxFixture("""
         if [ "$1" = controlvm ]; then touch sent; exit 0; fi
         if [ ! -f sent ]; then echo 'VMState="running"'; exit 0; fi
         echo denied >> calls
@@ -325,8 +329,67 @@ final class PowerCoreTests: XCTestCase {
         exit 1
         """)
         defer { try? FileManager.default.removeItem(at: directory) }
+        var config = fixture
+        config.actions[0].timeout = 1
         XCTAssertThrowsError(try ActionRunner(configuration: config).executeAll { _ in })
         XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("calls"), encoding: .utf8), "denied\n")
+    }
+
+    func testUnknownErrorsAndMalformedStatusRecoverOnlyWithExplicitPoweroff() throws {
+        for failure in [
+            "echo 'A future, unknown VirtualBox error' >&2; exit 73",
+            "echo 'VMState=\"poweroff\"'; exit 1",
+            "echo 'VMState=poweroff'",
+            "printf 'VMState=\"poweroff\"\\nVMState=\"running\"\\n'",
+            "echo 'No state returned'"
+        ] {
+            let (directory, config) = try virtualBoxFixture("""
+            if [ "$1" = controlvm ]; then echo sent >> controls; exit 0; fi
+            if [ ! -f controls ]; then echo 'VMState="running"'; exit 0; fi
+            if [ ! -f retried ]; then touch retried; \(failure); exit 0; fi
+            echo 'VMState="poweroff"'
+            """)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            var lines: [String] = []
+            try ActionRunner(configuration: config).executeAll { lines.append($0) }
+            XCTAssertTrue(lines.contains { $0.contains("vorübergehend nicht abfragbar") }, failure)
+            XCTAssertTrue(lines.contains { $0.contains("Zustand poweroff") }, failure)
+            XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("controls"), encoding: .utf8), "sent\n")
+        }
+    }
+
+    func testPermanentUnknownErrorWithPoweroffTextAbortsFollowingAction() throws {
+        let (directory, fixture) = try virtualBoxFixture("""
+        if [ "$1" = controlvm ]; then touch sent; exit 0; fi
+        if [ ! -f sent ]; then echo 'VMState="running"'; exit 0; fi
+        echo 'VMState="poweroff"'; echo 'Future error' >&2; exit 77
+        """)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var config = fixture
+        config.actions[0].timeout = 1
+        var following = Preparation()
+        following.kind = .shell
+        following.target = "touch \"\(directory.appendingPathComponent("unsafe").path)\""
+        config.actions.append(following)
+        let started = ProcessInfo.processInfo.systemUptime
+        XCTAssertThrowsError(try ActionRunner(configuration: config).executeAll { _ in }) { error in
+            XCTAssertTrue(error.localizedDescription.contains("ausgeschalteter Zustand nicht bestätigt"))
+            XCTAssertTrue(error.localizedDescription.contains("Future error"))
+        }
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("unsafe").path))
+    }
+
+    func testTransientInitialStatusFailureRecoversBeforeSendingShutdown() throws {
+        let (directory, config) = try virtualBoxFixture("""
+        if [ "$1" = controlvm ]; then touch sent; exit 0; fi
+        if [ -f sent ]; then echo 'VMState="poweroff"'; exit 0; fi
+        if [ ! -f retried ]; then touch retried; echo 'Unknown initial failure' >&2; exit 1; fi
+        echo 'VMState="running"'
+        """)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try ActionRunner(configuration: config).executeAll { _ in }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("sent").path))
     }
 
     func testServiceUpdateRecognizesContentsNotOnlyFileMetadata() throws {

@@ -129,9 +129,21 @@ Die lokale Zeitzone des Macs gilt; Änderungen werden beim nächsten Dienstzyklu
 - Protokollrotation ab ca. 512 KB; eine vorherige Datei bleibt erhalten. Befehlsausgaben sind auf ca. 1 MB begrenzt und werden vorübergehend mit Modus 0600 gespeichert.
 - Keine App-Telemetrie. Sparkle prüft optional Updates über GitHub und lädt sie nach Bestätigung herunter. Appcast und Archive sind zusätzlich mit Ed25519 signiert.
 
+## VirtualBox-Status und optionaler Prozess-Fallback
+
+Statusabfragen werden unabhängig von VirtualBox-Fehlertexten bis zum gemeinsamen Aktionszeitlimit wiederholt. Fehler, leere Antworten und mehrere oder ungültige `VMState`-Felder gelten als unbekannt. Ohne aktivierten Fallback ist nur ein explizit erfolgreich gelesener Zustand `poweroff` eine Ausschaltbestätigung. Shutdown-Befehle werden nicht wiederholt; ein fehlgeschlagener Befehl bricht weiterhin ab.
+
+Pro VirtualBox-Aktion kann „Prozess-Fallback bei nicht lesbarem VM-Status erlauben“ aktiviert werden. Standardmäßig ist diese Option aus. Vor dem Shutdown müssen VM-UUID und mindestens ein zugehöriger VM-Prozess des konfigurierten Benutzers lesbar sein. Die Prozesszuordnung erfolgt anhand der exakten `--startvm`-UUID aus den nativen Prozessargumenten von VirtualBoxVM/VBoxHeadless, nicht über Fenstertitel oder eine allgemeine Suche nach „VirtualBox“. Nicht eindeutig lesbare Kandidaten machen die Prozessliste unbekannt.
+
+Nur nach erfolgreich gesendetem Shutdown-Befehl darf der Fallback greifen: Mindestens drei Sekunden lang müssen wiederholte erfolgreiche Abfragen ergeben, dass der zugeordnete Prozess beendet ist, kein neuer Prozess mit dieser VM-UUID gefunden wird und die UUID nicht in `VBoxManage list runningvms` steht. Fehler in einer dieser Abfragen setzen das Bestätigungsintervall zurück. Fehlt schon die anfängliche Prozesszuordnung, bleibt die normale Statusprüfung erforderlich. Das bestehende Aktionszeitlimit gilt auch für den Fallback.
+
+Eine Fallback-Freigabe bestätigt ausdrücklich nur „VM nicht mehr laufend“, keinen sauberen Gast-Shutdown. Auch ein abgestürzter oder gespeicherter Gast kann diese Bedingungen erfüllen. Das Protokoll kennzeichnet diesen Unterschied. Es wird niemals ein VM-Prozess zwangsweise beendet.
+
 ## App aktualisieren
 
 Ab 0.3.0 enthält die Menüleiste „Nach Updates suchen …“. Unter „Betrieb“ gibt es denselben Button und eine Option für automatische Prüfungen. Sparkle verwendet einen signierten HTTPS-Appcast aus dem aktuellen GitHub Release und prüft auch die Signatur des heruntergeladenen Archivs vor dem Entpacken.
+
+Ab 0.3.6 sind die versionsgenauen Markdown-Hinweise aus `docs/releases/vVERSION.md` direkt im signierten Appcast eingebettet und im Sparkle-Dialog sichtbar. Fehlt die passende Datei oder ist sie leer, bricht die Appcast-Erstellung ab.
 
 Während eines lokalen Vorbereitungstests wird ein angeforderter App-Neustart aufgeschoben. Der separat laufende Systemdienst arbeitet unabhängig vom App-Update weiter. Nach dem App-Neustart wird eine abweichende Dienstdatei erkannt und nach Administratorfreigabe atomar ersetzt; die aktive Konfiguration wird dabei nicht überschrieben. Der Dienst wechselt vor Beginn des nächsten Leerlauf-Zyklus auf die neue Datei. Eine bereits laufende Aktionskette einschließlich ihres abschließenden Shutdowns läuft zuerst zu Ende.
 

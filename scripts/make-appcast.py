@@ -13,7 +13,18 @@ ROOT = Path(__file__).resolve().parent.parent
 NAMESPACE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 ET.register_namespace('sparkle', NAMESPACE)
 
-def make_feed(version, tag, signature, length, repository):
+def load_release_notes(version):
+    if not re.fullmatch(r'\d+\.\d+\.\d+', version):
+        raise ValueError('Invalid release notes version')
+    path = ROOT / 'docs/releases' / ('v' + version + '.md')
+    if not path.is_file():
+        raise ValueError('Missing release notes for ' + version)
+    notes = path.read_text(encoding='utf-8').strip()
+    if not notes:
+        raise ValueError('Empty release notes for ' + version)
+    return notes
+
+def make_feed(version, tag, signature, length, repository, release_notes):
     if not re.fullmatch(r'\d+\.\d+\.\d+', version) or tag not in (version, 'v' + version):
         raise ValueError('Version and release tag must match')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
@@ -22,6 +33,8 @@ def make_feed(version, tag, signature, length, repository):
         raise ValueError('Invalid Ed25519 archive signature')
     if length <= 0:
         raise ValueError('Empty archive')
+    if not release_notes.strip():
+        raise ValueError('Missing release notes')
     rss = ET.Element('rss', {'version': '2.0'})
     channel = ET.SubElement(rss, 'channel')
     ET.SubElement(channel, 'title').text = 'Mac Power Schedule'
@@ -34,7 +47,10 @@ def make_feed(version, tag, signature, length, repository):
     ET.SubElement(item, f'{{{NAMESPACE}}}version').text = version
     ET.SubElement(item, f'{{{NAMESPACE}}}shortVersionString').text = version
     ET.SubElement(item, f'{{{NAMESPACE}}}minimumSystemVersion').text = '13.0.0'
-    ET.SubElement(item, 'description').text = 'Neue Version von Mac Power Schedule. Änderungen und Hinweise stehen auf der verlinkten Release-Seite.'
+    # Sparkle 2.10 renders native Markdown, including headings, lists and emphasis.
+    # Embedding the text also covers it with the existing appcast signature.
+    ET.SubElement(item, 'description', {f'{{{NAMESPACE}}}format': 'markdown'}).text = release_notes
+    ET.SubElement(item, f'{{{NAMESPACE}}}fullReleaseNotesLink').text = f'https://github.com/{repository}/releases/tag/{tag}'
     ET.SubElement(item, 'enclosure', {
         'url': f'https://github.com/{repository}/releases/download/{tag}/Mac-Power-Schedule.zip',
         'length': str(length), 'type': 'application/octet-stream',
@@ -70,7 +86,7 @@ def main():
     signature = invoke(['-p', str(archive)])
     invoke(['--verify', str(archive), signature])
     feed = ROOT / 'dist/appcast.xml'
-    feed.write_bytes(make_feed(version, tag, signature, archive.stat().st_size, repository))
+    feed.write_bytes(make_feed(version, tag, signature, archive.stat().st_size, repository, load_release_notes(version)))
     invoke([str(feed), '--disable-signing-warning'])
     invoke(['--verify', str(feed)])
     print('Archive signature and signed appcast verified for ' + tag)

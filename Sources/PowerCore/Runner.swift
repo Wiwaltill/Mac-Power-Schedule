@@ -93,9 +93,12 @@ public enum Command {
 public struct ActionRunner: Sendable {
     public let configuration: Configuration
     public let privileged: Bool
-    public init(configuration: Configuration, privileged: Bool = false) {
+    private let processSnapshot: @Sendable (UInt32) throws -> [VirtualBoxProcess]
+    public init(configuration: Configuration, privileged: Bool = false,
+                processSnapshot: @escaping @Sendable (UInt32) throws -> [VirtualBoxProcess] = { try VirtualBoxProcesses.snapshot(userID: $0) }) {
         self.configuration = configuration
         self.privileged = privileged
+        self.processSnapshot = processSnapshot
     }
     private func run(_ executable: String, _ arguments: [String], timeout: Int) throws -> String {
         if privileged {
@@ -118,7 +121,17 @@ public struct ActionRunner: Sendable {
             var lastStatusError: String?
             var reportedRetry = false
             var lastReportedState: String?
+            var machineUUID: UUID?
+            var trackedProcesses: [VirtualBoxProcess] = []
             var shutdownRequested = false
+            var absentSince: Double?
+            func linesFromUUID(_ output: String) -> [UUID] {
+                let fields = output.split(separator: "\n").filter { $0.hasPrefix("UUID=") }
+                guard fields.count == 1 else { return [] }
+                let raw = String(fields[0].dropFirst("UUID=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard raw.hasPrefix("\""), raw.hasSuffix("\""), let uuid = UUID(uuidString: String(raw.dropFirst().dropLast())) else { return [] }
+                return [uuid]
+            }
             func remaining(maximum: Int = 15) throws -> Int {
                 let value = Int(ceil(deadline - ProcessInfo.processInfo.systemUptime))
                 guard value > 0 else {
@@ -127,50 +140,96 @@ public struct ActionRunner: Sendable {
                 }
                 return min(value, maximum)
             }
+            func stoppedByFallback() throws -> Bool {
+                guard shutdownRequested, !trackedProcesses.isEmpty, let uuid = machineUUID else { return false }
+                let output = try run(configuration.vboxPath, ["list", "runningvms"], timeout: remaining())
+                var running = Set<UUID>()
+                for line in output.split(separator: "\n") {
+                    let text = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard text.hasPrefix("\""), text.hasSuffix("}"),
+                          let marker = text.range(of: "\" {", options: .backwards),
+                          let entry = UUID(uuidString: String(text[marker.upperBound...].dropLast())) else {
+                        throw ScheduleError.message("Liste laufender VMs ist nicht eindeutig lesbar.")
+                    }
+                    running.insert(entry)
+                }
+                let processes = try processSnapshot(configuration.userID)
+                guard !running.contains(uuid), !processes.contains(where: { $0.uuid == uuid || trackedProcesses.map(\.pid).contains($0.pid) }) else {
+                    absentSince = nil
+                    return false
+                }
+                _ = try remaining()
+                guard !Command.terminationRequested else { throw CommandCancellation.afterLaunch }
+                let now = ProcessInfo.processInfo.systemUptime
+                if absentSince == nil { absentSince = now }
+                return now - absentSince! >= 3
+            }
             func state() throws -> String {
                 while true {
-                    let output: String
                     do {
-                        output = try run(configuration.vboxPath, ["showvminfo", action.target, "--machinereadable"], timeout: remaining())
+                        let output = try run(configuration.vboxPath, ["showvminfo", action.target, "--machinereadable"], timeout: remaining())
+                        guard !Command.terminationRequested else { throw CommandCancellation.afterLaunch }
+                        _ = try remaining()
+                        // A read error, missing state or malformed/duplicate field is unknown,
+                        // never evidence of poweroff. The opt-in fallback requires separate evidence.
+                        let lines = output.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { $0.hasPrefix("VMState=") }
+                        guard lines.count == 1 else { throw ScheduleError.message("VirtualBox liefert keinen eindeutigen VM-Status.") }
+                        let raw = String(lines[0].dropFirst("VMState=".count))
+                        guard raw.range(of: #"^"[a-z]+"$"#, options: .regularExpression) != nil else {
+                            throw ScheduleError.message("VirtualBox liefert einen ungültigen VM-Status.")
+                        }
+                        let value = String(raw.dropFirst().dropLast())
+                        if !shutdownRequested {
+                            let uuids = linesFromUUID(output)
+                            machineUUID = uuids.count == 1 ? uuids.first : nil
+                        }
+                        absentSince = nil
+                        lastStatusError = nil
+                        if value != lastReportedState {
+                            log("VirtualBox: \(action.target) – Zustand \(value).")
+                            lastReportedState = value
+                        }
+                        return value
                     } catch {
-                        let detail = error.localizedDescription
-                        // A closing VirtualBox console can temporarily reject a shared session.
-                        // Only retry known session teardown failures from showvminfo.
-                        // E_ACCESSDENIED alone must never hide an actual permission error.
-                        let consoleClosing = detail.contains("Failed to get a console object from the direct session")
-                            && detail.contains("VBOX_E_INVALID_OBJECT_STATE")
-                        let sessionClosing = shutdownRequested
-                            && detail.contains("The object is not ready")
-                            && detail.contains("E_ACCESSDENIED")
-                            && detail.contains("VBoxManageInfo.cpp")
-                            && detail.contains("The session is not locked (session state: Unlocked)")
-                            && detail.contains("NS_ERROR_UNEXPECTED")
-                            && detail.contains("component SessionWrap")
-                        guard !Command.terminationRequested, consoleClosing || sessionClosing else { throw error }
-                        lastStatusError = detail
+                        // Only read-only status probes are retried, regardless of error wording.
+                        // Cancellation remains immediate; the shared action deadline is never reset.
+                        guard !Command.terminationRequested else { throw error }
+                        lastStatusError = error.localizedDescription
+                        if action.allowProcessExitFallback == true {
+                            do {
+                                if try stoppedByFallback() {
+                                    log("VirtualBox: \(action.target) – optionaler Fallback: zuvor erfasster VM-Prozess beendet und VM-UUID wiederholt nicht in laufenden VMs. Sauberer Gast-Shutdown nicht bestätigt.")
+                                    return "stopped-by-fallback"
+                                }
+                            } catch {
+                                absentSince = nil
+                                lastStatusError = error.localizedDescription
+                            }
+                        }
                         _ = try remaining()
                         if !reportedRetry {
-                            log("VirtualBox: \(action.target) – Sitzung vorübergehend nicht abfragbar; Status wird bis zum Zeitlimit erneut geprüft.")
+                            log("VirtualBox: \(action.target) – Status vorübergehend nicht abfragbar; Status wird bis zum Zeitlimit erneut geprüft. Fehler sind keine Ausschaltbestätigung.")
                             reportedRetry = true
                         }
-                        Thread.sleep(forTimeInterval: min(1, max(0.1, deadline - ProcessInfo.processInfo.systemUptime)))
-                        continue
+                        Thread.sleep(forTimeInterval: min(1, max(0.01, deadline - ProcessInfo.processInfo.systemUptime)))
                     }
-                    guard let line = output.split(separator: "\n").first(where: { $0.hasPrefix("VMState=") }) else {
-                        throw ScheduleError.message("VirtualBox liefert keinen VM-Status.")
-                    }
-                    let value = String(line.dropFirst("VMState=".count)).trimmingCharacters(in: CharacterSet(charactersIn: "\"\r"))
-                    lastStatusError = nil
-                    if value != lastReportedState {
-                        log("VirtualBox: \(action.target) – Zustand \(value).")
-                        lastReportedState = value
-                    }
-                    return value
                 }
             }
             let initial = try state()
             if initial == "poweroff" { return }
             guard initial == "running" else { throw ScheduleError.message("VM ist \(initial). Sie muss laufen oder bereits ausgeschaltet sein.") }
+            if action.allowProcessExitFallback == true {
+                do {
+                    guard let uuid = machineUUID else { throw ScheduleError.message("VM-UUID konnte nicht eindeutig gelesen werden.") }
+                    trackedProcesses = try processSnapshot(configuration.userID).filter { $0.uuid == uuid }
+                    guard !trackedProcesses.isEmpty else { throw ScheduleError.message("Kein eindeutig zugeordneter VM-Prozess gefunden.") }
+                    log("VirtualBox: \(action.target) – optionaler Prozess-Fallback für VM-UUID \(uuid.uuidString) vorbereitet.")
+                } catch {
+                    trackedProcesses = []
+                    log("VirtualBox: \(action.target) – Prozess-Fallback nicht verfügbar: \(error.localizedDescription) Reguläre Statusprüfung bleibt erforderlich.")
+                }
+            }
             switch action.resolvedShutdownMethod {
             case .homeAssistantConsole:
                 log("VirtualBox: \(action.target) – host shutdown wird über die virtuelle Tastatur an die Home-Assistant-Konsole gesendet.")
@@ -188,7 +247,7 @@ public struct ActionRunner: Sendable {
             shutdownRequested = true
             while true {
                 let current = try state()
-                if current == "poweroff" { return }
+                if current == "poweroff" || current == "stopped-by-fallback" { return }
                 guard current == "running" || current == "stopping" else { throw ScheduleError.message("Unerwarteter VM-Status: \(current)") }
                 _ = try remaining()
                 Thread.sleep(forTimeInterval: min(2, max(0.1, deadline - ProcessInfo.processInfo.systemUptime)))

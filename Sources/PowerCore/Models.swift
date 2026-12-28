@@ -35,6 +35,8 @@ public struct Preparation: Codable, Identifiable, Equatable, Sendable {
     /// Optional custom command. Legacy configurations infer ACPI/custom when shutdownMethod is absent.
     public var shutdownCommand: String?
     public var shutdownMethod: VirtualBoxShutdownMethod?
+    /// Opt-in: process exit plus repeated absence from VirtualBox's running list.
+    public var allowProcessExitFallback: Bool?
     public var resolvedShutdownMethod: VirtualBoxShutdownMethod {
         shutdownMethod ?? (shutdownCommand == nil ? .acpi : .custom)
     }

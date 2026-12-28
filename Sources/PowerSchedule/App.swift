@@ -241,6 +241,12 @@ struct SettingsView: View {
                                                 Text("Zum Beispiel SSH mit Schlüsselanmeldung. Erst nach erfolgreichem Befehl wird auf den ausgeschalteten VM-Zustand gewartet. Zeitlimit gilt für Befehl und Statusprüfung zusammen. Keine Kennwörter oder Tokens eintragen.")
                                                     .font(.caption).foregroundStyle(.secondary)
                                             }
+                                            Toggle("Prozess-Fallback bei nicht lesbarem VM-Status erlauben", isOn: Binding(
+                                                get: { action.allowProcessExitFallback == true },
+                                                set: { action.allowProcessExitFallback = $0 }
+                                            ))
+                                            Text("Optional: Ein zuvor per UUID zugeordneter VM-Prozess muss beendet und die VM mindestens 3 Sekunden wiederholt nicht in der Liste laufender VMs enthalten sein. Das bestätigt nur, dass die VM nicht mehr läuft – auch nach Absturz oder gespeichertem Zustand. Standardmäßig aus.")
+                                                .font(.caption).foregroundStyle(.secondary)
                                         }
                                         HStack {
                                             Text("Zeitlimit (Sekunden)")
