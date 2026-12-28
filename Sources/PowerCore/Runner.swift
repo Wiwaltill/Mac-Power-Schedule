@@ -142,10 +142,10 @@ public struct ActionRunner: Sendable {
                         let sessionClosing = shutdownRequested
                             && detail.contains("The object is not ready")
                             && detail.contains("E_ACCESSDENIED")
-                            && detail.contains("component SessionMachine")
                             && detail.contains("VBoxManageInfo.cpp")
                             && detail.contains("The session is not locked (session state: Unlocked)")
                             && detail.contains("NS_ERROR_UNEXPECTED")
+                            && detail.contains("component SessionWrap")
                         guard !Command.terminationRequested, consoleClosing || sessionClosing else { throw error }
                         lastStatusError = detail
                         _ = try remaining()
